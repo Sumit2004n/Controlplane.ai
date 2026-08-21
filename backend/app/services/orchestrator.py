@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
+from app.audit import append_audit
 from app.config import get_settings
 from app.detectors.base import AnalysisContext, RiskResultDTO, severity_for
 from app.detectors.bias import BiasDetector
@@ -14,11 +15,12 @@ from app.detectors.hallucination import HallucinationDetector
 from app.detectors.pii import PIIDetector
 from app.detectors.policy import PolicyDetector
 from app.detectors.pregate import PreGate
-from app.models import AuditLog, Interaction, Policy, RiskResult
+from app.models import Interaction, Policy, RiskResult
 from app.scoring.aggregator import RiskAggregator
 from app.scoring.decision import SAFE_FALLBACK, DecisionEngine
 from app.services.explanation import build_explanation
 from app.services.llm import LLMClient
+from app.security import encrypt_text
 
 
 class ControlPlane:
@@ -56,6 +58,9 @@ class ControlPlane:
         scenario_id: str | None = None,
         generate_meta: dict | None = None,
         persist: bool = True,
+        actor: str = "system",
+        org_id: int | None = None,
+        request_id: str = "",
     ) -> dict:
         t0 = time.perf_counter()
         history = conversation_history or []
@@ -136,8 +141,20 @@ class ControlPlane:
                 decision_out["decision"] = "FLAG"
                 decision_out["reasons"].append("Pre-gate flagged the prompt; ControlPlane will not silently allow.")
 
+        raw_decision = decision_out["decision"]
+        served_decision = raw_decision
+        user_output = decision_out["final_user_output"]
+        enforcement_mode = getattr(policy, "enforcement_mode", "enforce") or "enforce"
+        if enforcement_mode == "shadow" and raw_decision != "ALLOW":
+            served_decision = "ALLOW"
+            user_output = response
+            decision_out["reasons"].append(
+                "Shadow mode: the control decision was recorded but not enforced on the user-facing output."
+            )
+        decision_out["decision"] = served_decision
+        decision_out["final_user_output"] = user_output
         explanation = build_explanation(
-            decision_out["decision"],
+            raw_decision,
             agg["overall_risk"],
             results,
             policy,
@@ -178,6 +195,8 @@ class ControlPlane:
                 "weights": agg["weights"],
                 "high_risk_action": policy.high_risk_action,
                 "critical_action": policy.critical_action,
+                "enforcement_mode": getattr(policy, "enforcement_mode", "enforce"),
+                "version": getattr(policy, "version", 1),
                 "assumption": "Thresholds and weights are prototype assumptions, not production SLAs.",
             },
             "prompt": prompt,
@@ -201,7 +220,9 @@ class ControlPlane:
             },
             "overall_risk": agg["overall_risk"],
             "overall_severity": agg["severity"],
-            "decision": decision_out["decision"],
+            "decision": served_decision,
+            "control_decision": raw_decision,
+            "enforcement_mode": enforcement_mode,
             "reasons": decision_out["reasons"],
             "evidence": evidence,
             "explanation": explanation,
@@ -224,28 +245,34 @@ class ControlPlane:
             public_id = self._next_public_id(db)
             row = Interaction(
                 public_id=public_id,
+                org_id=org_id,
                 application_id=application,
-                user_prompt=prompt,
-                ai_response=response,
-                edited_response=decision_out["edited_response"],
-                final_user_output=decision_out["final_user_output"],
+                user_prompt=encrypt_text(prompt) or "",
+                ai_response=encrypt_text(response) or "",
+                edited_response=encrypt_text(decision_out["edited_response"]) if decision_out["edited_response"] else None,
+                final_user_output=encrypt_text(user_output) or "",
                 conversation_id=conversation_id or public_id,
                 conversation_history=history,
                 user_role=user_role,
                 region=region,
                 overall_risk=agg["overall_risk"],
-                decision=decision_out["decision"],
+                decision=served_decision,
+                control_decision=raw_decision,
+                enforcement_mode=enforcement_mode,
                 policy_id=policy.id,
+                policy_version=getattr(policy, "version", 1) or 1,
                 latency_ms=latency["total_ms"],
                 latency_breakdown=latency,
                 reasons=decision_out["reasons"],
                 evidence=evidence,
                 pre_gate=pre,
-                explanation=explanation,
+                explanation=encrypt_text(explanation) or "",
                 abstained=decision_out["abstained"],
-                review_status="pending" if decision_out["decision"] == "FLAG" else "none",
+                review_status="pending" if raw_decision == "FLAG" else "none",
                 scenario_id=scenario_id,
                 token_usage=payload["token_usage"],
+                actor=actor,
+                request_id=request_id,
             )
             db.add(row)
             db.flush()
@@ -263,24 +290,29 @@ class ControlPlane:
                         latency_ms=r.latency_ms,
                     )
                 )
-            db.add(
-                AuditLog(
-                    interaction_id=public_id,
-                    event="DECISION",
-                    actor="controlplane",
-                    metadata_json={
-                        "decision": decision_out["decision"],
-                        "overall_risk": agg["overall_risk"],
-                        "policy": policy.name,
-                        "risks": {r.risk_type: r.score for r in results},
-                    },
-                )
+            append_audit(
+                db,
+                event="DECISION",
+                actor=actor,
+                interaction_id=public_id,
+                request_id=request_id,
+                metadata={
+                    "decision": served_decision,
+                    "control_decision": raw_decision,
+                    "enforcement_mode": enforcement_mode,
+                    "overall_risk": agg["overall_risk"],
+                    "policy": policy.name,
+                    "policy_version": getattr(policy, "version", 1),
+                    "risks": {r.risk_type: r.score for r in results},
+                },
             )
             db.commit()
             db.refresh(row)
             payload["interaction_id"] = public_id
             payload["id"] = row.id
             payload["review_status"] = row.review_status
+            payload["policy_version"] = row.policy_version
+            payload["actor"] = actor
         else:
             payload["interaction_id"] = "SIM"
             payload["review_status"] = "none"
@@ -321,6 +353,9 @@ class ControlPlane:
                 region=req.get("region") or "India",
                 scenario_id=req.get("scenario_id"),
                 generate_meta=gen,
+                actor=req.get("actor") or "system",
+                org_id=req.get("org_id"),
+                request_id=req.get("request_id") or "",
             )
         return self.analyze(
             db,
@@ -333,6 +368,9 @@ class ControlPlane:
             region=req.get("region") or "India",
             scenario_id=req.get("scenario_id"),
             generate_meta=gen,
+            actor=req.get("actor") or "system",
+            org_id=req.get("org_id"),
+            request_id=req.get("request_id") or "",
         )
 
     def _next_public_id(self, db: Session) -> str:

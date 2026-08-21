@@ -8,6 +8,8 @@ if db_path.exists():
 os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
 os.environ["DEMO_MODE"] = "true"
 os.environ["LLM_API_KEY"] = ""
+os.environ["AUTH_REQUIRED"] = "true"
+os.environ["SECRET_KEY"] = "unit-test-secret-key"
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,6 +29,8 @@ def client():
     finally:
         db.close()
     with TestClient(app) as c:
+        r = c.post("/api/auth/login", json={"email": "admin@meridian.example", "password": "ChangeMe!Admin"})
+        assert r.status_code == 200, r.text
         yield c
 
 

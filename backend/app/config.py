@@ -17,9 +17,20 @@ class Settings(BaseSettings):
     fail_safe_on_detector_error: bool = True
     knowledge_base_dir: str = "../data/knowledge_base"
 
+    auth_required: bool = True
+    secret_key: str = "controlplane-dev-secret-change-me"
+    jwt_expire_minutes: int = 480
+    cookie_secure: bool = False
+    encryption_key: str = ""
+    demo_api_key: str = "cpk_demo_meridian_controlplane"
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def using_default_secret(self) -> bool:
+        return self.secret_key == "controlplane-dev-secret-change-me"
 
 
 @lru_cache

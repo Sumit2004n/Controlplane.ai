@@ -2,31 +2,41 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
+from app.audit import append_audit, verify_chain
 from app.database.session import get_db
+from app.deps import ROLE_PERMS, Principal, get_principal, require_perm
 from app.detectors.hallucination import get_index
-from app.models import AuditLog, Document, Feedback, Interaction, Policy, Review, RiskResult
+from app.models import ApiKey, AuditLog, Document, Feedback, Interaction, Policy, PolicyVersion, Review, RiskResult, User
 from app.schemas import (
     AnalyzeRequest,
+    ApiKeyCreateRequest,
     FeedbackRequest,
     GenerateRequest,
+    LoginRequest,
     PolicyCreateRequest,
     PolicyUpdateRequest,
     PregateRequest,
     ReviewSubmitRequest,
     SimulateRequest,
 )
+from app.security import create_token, generate_api_key, hash_api_key, verify_password, decrypt_text
 from app.services.llm import load_scenarios
 from app.services.orchestrator import controlplane
+from app.database.seed import snapshot_policy
 
 router = APIRouter()
 
 
 def _hist(req) -> list[dict]:
     return [h.model_dump() if hasattr(h, "model_dump") else h for h in (req.conversation_history or [])]
+
+
+def _rid(request: Request) -> str:
+    return getattr(request.state, "request_id", "") or ""
 
 
 def serialize_policy(p: Policy) -> dict:
@@ -50,6 +60,9 @@ def serialize_policy(p: Policy) -> dict:
         "critical_action": p.critical_action,
         "critical_score": p.critical_score,
         "fail_safe_action": p.fail_safe_action,
+        "fail_mode": getattr(p, "fail_mode", "closed"),
+        "enforcement_mode": getattr(p, "enforcement_mode", "enforce"),
+        "version": getattr(p, "version", 1),
         "notes": p.notes,
         "assumption": "Thresholds are prototype assumptions and may be changed for a demo.",
     }
@@ -61,11 +74,11 @@ def serialize_interaction(row: Interaction, include_risks: bool = True) -> dict:
         "id": row.id,
         "interaction_id": row.public_id,
         "application": row.application_id,
-        "prompt": row.user_prompt,
-        "user_prompt": row.user_prompt,
-        "ai_response": row.ai_response,
-        "edited_response": row.edited_response,
-        "final_user_output": row.final_user_output,
+        "prompt": decrypt_text(row.user_prompt) or "",
+        "user_prompt": decrypt_text(row.user_prompt) or "",
+        "ai_response": decrypt_text(row.ai_response) or "",
+        "edited_response": decrypt_text(row.edited_response) if row.edited_response else None,
+        "final_user_output": decrypt_text(row.final_user_output) or "",
         "conversation_id": row.conversation_id,
         "conversation_history": row.conversation_history or [],
         "user_role": row.user_role,
@@ -73,13 +86,16 @@ def serialize_interaction(row: Interaction, include_risks: bool = True) -> dict:
         "timestamp": row.timestamp.isoformat() if row.timestamp else None,
         "overall_risk": row.overall_risk,
         "decision": row.decision,
+        "control_decision": getattr(row, "control_decision", None) or row.decision,
+        "enforcement_mode": getattr(row, "enforcement_mode", "enforce"),
         "policy": serialize_policy(policy) if policy else None,
+        "policy_version": getattr(row, "policy_version", 1),
         "latency_ms": row.latency_ms,
         "latency": row.latency_breakdown or {},
         "reasons": row.reasons or [],
         "evidence": row.evidence or [],
         "pre_gate": row.pre_gate or {},
-        "explanation": row.explanation,
+        "explanation": decrypt_text(row.explanation) or "",
         "abstained": row.abstained,
         "review_status": row.review_status,
         "scenario_id": row.scenario_id,
@@ -113,8 +129,86 @@ def serialize_interaction(row: Interaction, include_risks: bool = True) -> dict:
     return data
 
 
+@router.post("/api/auth/login")
+def login(req: LoginRequest, response: Response, db: Session = Depends(get_db)):
+    from app.config import get_settings
+
+    user = db.query(User).filter(User.email == req.email.strip().lower()).first()
+    if not user or not user.is_active or not verify_password(req.password, user.password_hash):
+        raise HTTPException(401, "Invalid email or password")
+    token = create_token(user.id, user.email, user.role, user.org_id)
+    settings = get_settings()
+    response.set_cookie(
+        "cp_session",
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+        max_age=settings.jwt_expire_minutes * 60,
+        path="/",
+    )
+    append_audit(db, event="LOGIN", actor=user.email, metadata={"role": user.role}, commit=True)
+    return {"email": user.email, "name": user.name, "role": user.role, "org_id": user.org_id, "token": token}
+
+
+@router.post("/api/auth/logout")
+def logout(response: Response, principal: Principal = Depends(get_principal), db: Session = Depends(get_db)):
+    response.delete_cookie("cp_session", path="/")
+    append_audit(db, event="LOGOUT", actor=principal.email, commit=True)
+    return {"ok": True}
+
+
+@router.get("/api/auth/me")
+def me(principal: Principal = Depends(get_principal)):
+    return {
+        "email": principal.email,
+        "name": principal.name,
+        "role": principal.role,
+        "org_id": principal.org_id,
+        "via": principal.via,
+        "permissions": sorted(ROLE_PERMS.get(principal.role, [])),
+    }
+
+
+@router.post("/api/auth/api-keys")
+def create_api_key(
+    req: ApiKeyCreateRequest,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_perm("keys")),
+):
+    raw = generate_api_key()
+    row = ApiKey(
+        org_id=principal.org_id,
+        name=req.name,
+        prefix=raw[:12],
+        key_hash=hash_api_key(raw),
+        role="operator",
+        is_active=True,
+    )
+    db.add(row)
+    append_audit(db, event="API_KEY_CREATED", actor=principal.email, metadata={"name": req.name, "prefix": row.prefix})
+    db.commit()
+    return {"key": raw, "prefix": row.prefix, "name": req.name, "note": "Store this key now. It is not shown again."}
+
+
+@router.get("/api/auth/api-keys")
+def list_api_keys(db: Session = Depends(get_db), principal: Principal = Depends(require_perm("keys"))):
+    rows = db.query(ApiKey).filter(ApiKey.org_id == principal.org_id).all()
+    return {
+        "items": [
+            {"id": k.id, "name": k.name, "prefix": k.prefix, "role": k.role, "is_active": k.is_active, "last_used_at": k.last_used_at.isoformat() if k.last_used_at else None}
+            for k in rows
+        ]
+    }
+
+
 @router.post("/api/interactions/analyze")
-def analyze(req: AnalyzeRequest, db: Session = Depends(get_db)):
+def analyze(
+    req: AnalyzeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_perm("analyze")),
+):
     if not req.response:
         raise HTTPException(400, "response is required for /analyze (use generate-and-analyze to create one)")
     return controlplane.analyze(
@@ -127,11 +221,19 @@ def analyze(req: AnalyzeRequest, db: Session = Depends(get_db)):
         user_role=req.user_role,
         region=req.region,
         scenario_id=req.scenario_id,
+        actor=principal.email,
+        org_id=principal.org_id,
+        request_id=_rid(request),
     )
 
 
 @router.post("/api/interactions/generate-and-analyze")
-def generate_and_analyze(req: GenerateRequest, db: Session = Depends(get_db)):
+def generate_and_analyze(
+    req: GenerateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_perm("analyze")),
+):
     return controlplane.generate_and_analyze(
         db,
         {
@@ -142,25 +244,29 @@ def generate_and_analyze(req: GenerateRequest, db: Session = Depends(get_db)):
             "user_role": req.user_role,
             "region": req.region,
             "scenario_id": req.scenario_id,
+            "actor": principal.email,
+            "org_id": principal.org_id,
+            "request_id": _rid(request),
         },
     )
 
 
 @router.post("/api/pregate")
-def pregate(req: PregateRequest):
+def pregate(req: PregateRequest, principal: Principal = Depends(require_perm("analyze"))):
     return controlplane.pregate.check(req.application, req.user_prompt, req.region)
 
 
 @router.get("/api/interactions")
 def list_interactions(
     db: Session = Depends(get_db),
+    principal: Principal = Depends(require_perm("read")),
     application: str | None = None,
     decision: str | None = None,
     region: str | None = None,
     q: str | None = None,
     limit: int = Query(50, le=200),
 ):
-    query = db.query(Interaction).order_by(Interaction.timestamp.desc())
+    query = db.query(Interaction).filter(Interaction.org_id == principal.org_id).order_by(Interaction.timestamp.desc())
     if application:
         query = query.filter(Interaction.application_id == application)
     if decision:
@@ -175,8 +281,8 @@ def list_interactions(
 
 
 @router.get("/api/interactions/{public_id}")
-def get_interaction(public_id: str, db: Session = Depends(get_db)):
-    row = db.query(Interaction).filter(Interaction.public_id == public_id).first()
+def get_interaction(public_id: str, db: Session = Depends(get_db), principal: Principal = Depends(require_perm("read"))):
+    row = db.query(Interaction).filter(Interaction.public_id == public_id, Interaction.org_id == principal.org_id).first()
     if not row:
         raise HTTPException(404, "Interaction not found")
     data = serialize_interaction(row)
@@ -208,8 +314,11 @@ def get_interaction(public_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/api/reviews")
-def list_reviews(db: Session = Depends(get_db), status: str = "pending"):
-    query = db.query(Interaction).filter(Interaction.decision == "FLAG")
+def list_reviews(db: Session = Depends(get_db), principal: Principal = Depends(require_perm("review")), status: str = "pending"):
+    query = db.query(Interaction).filter(
+        Interaction.org_id == principal.org_id,
+        ((Interaction.decision == "FLAG") | (Interaction.control_decision == "FLAG")),
+    )
     if status != "all":
         if status == "pending":
             query = query.filter(Interaction.review_status.in_(["pending", "none"]))
@@ -236,8 +345,14 @@ def list_reviews(db: Session = Depends(get_db), status: str = "pending"):
 
 
 @router.post("/api/reviews/{public_id}")
-def submit_review(public_id: str, req: ReviewSubmitRequest, db: Session = Depends(get_db)):
-    row = db.query(Interaction).filter(Interaction.public_id == public_id).first()
+def submit_review(
+    public_id: str,
+    req: ReviewSubmitRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_perm("review")),
+):
+    row = db.query(Interaction).filter(Interaction.public_id == public_id, Interaction.org_id == principal.org_id).first()
     if not row:
         raise HTTPException(404, "Interaction not found")
     review = Review(
@@ -271,61 +386,69 @@ def submit_review(public_id: str, req: ReviewSubmitRequest, db: Session = Depend
                 comment=req.comment,
             )
         )
-    db.add(
-        AuditLog(
-            interaction_id=public_id,
-            event="HUMAN_OVERRIDE",
-            actor=req.reviewer,
-            metadata_json={
-                "original_decision": row.decision,
-                "human_decision": req.decision,
-                "label": req.label,
-                "comment": req.comment,
-            },
-        )
+    append_audit(
+        db,
+        event="HUMAN_OVERRIDE",
+        actor=principal.email,
+        interaction_id=public_id,
+        request_id=_rid(request),
+        metadata={
+            "original_decision": row.decision,
+            "human_decision": req.decision,
+            "label": req.label,
+            "comment": req.comment,
+        },
     )
     db.commit()
     return serialize_interaction(row)
 
 
 @router.get("/api/policies")
-def list_policies(db: Session = Depends(get_db)):
-    return {"items": [serialize_policy(p) for p in db.query(Policy).order_by(Policy.id.asc()).all()]}
+def list_policies(db: Session = Depends(get_db), principal: Principal = Depends(require_perm("read"))):
+    return {"items": [serialize_policy(p) for p in db.query(Policy).filter(Policy.org_id == principal.org_id).order_by(Policy.id.asc()).all()]}
 
 
 @router.post("/api/policies")
-def create_policy(req: PolicyCreateRequest, db: Session = Depends(get_db)):
+def create_policy(req: PolicyCreateRequest, db: Session = Depends(get_db), principal: Principal = Depends(require_perm("policy"))):
     payload = req.model_dump(exclude_none=True)
-    row = Policy(**payload)
+    row = Policy(org_id=principal.org_id, **payload)
     db.add(row)
+    db.flush()
+    db.add(PolicyVersion(policy_id=row.id, version=1, snapshot=snapshot_policy(row), actor=principal.email))
+    append_audit(db, event="POLICY_CREATE", actor=principal.email, metadata={"policy_id": row.id, "name": row.name})
     db.commit()
     db.refresh(row)
     return serialize_policy(row)
 
 
 @router.put("/api/policies/{policy_id}")
-def update_policy(policy_id: int, req: PolicyUpdateRequest, db: Session = Depends(get_db)):
-    row = db.query(Policy).filter(Policy.id == policy_id).first()
+def update_policy(
+    policy_id: int,
+    req: PolicyUpdateRequest,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_perm("policy")),
+):
+    row = db.query(Policy).filter(Policy.id == policy_id, Policy.org_id == principal.org_id).first()
     if not row:
         raise HTTPException(404, "Policy not found")
+    before = snapshot_policy(row)
     for k, v in req.model_dump(exclude_none=True).items():
         setattr(row, k, v)
-    db.commit()
-    db.refresh(row)
-    db.add(
-        AuditLog(
-            interaction_id="",
-            event="POLICY_UPDATE",
-            actor="governance_manager",
-            metadata_json={"policy_id": row.id, "name": row.name},
-        )
+    row.version = (row.version or 1) + 1
+    db.add(PolicyVersion(policy_id=row.id, version=row.version, snapshot=snapshot_policy(row), actor=principal.email))
+    append_audit(
+        db,
+        event="POLICY_UPDATE",
+        actor=principal.email,
+        metadata={"policy_id": row.id, "name": row.name, "version": row.version, "before": before, "after": snapshot_policy(row)},
     )
     db.commit()
+    db.refresh(row)
     return serialize_policy(row)
 
 
 @router.post("/api/policies/simulate")
-def simulate(req: SimulateRequest, db: Session = Depends(get_db)):
+def simulate(req: SimulateRequest, request: Request, db: Session = Depends(get_db), principal: Principal = Depends(require_perm("analyze"))):
     apps = req.applications or ["customer_support", "employee_copilot", "decision_support"]
     results = []
     for app in apps:
@@ -337,6 +460,9 @@ def simulate(req: SimulateRequest, db: Session = Depends(get_db)):
             conversation_history=_hist(req),
             region=req.region,
             persist=False,
+            actor=principal.email,
+            org_id=principal.org_id,
+            request_id=_rid(request),
         )
         results.append(payload)
     return {
@@ -346,8 +472,8 @@ def simulate(req: SimulateRequest, db: Session = Depends(get_db)):
 
 
 @router.get("/api/analytics")
-def analytics(db: Session = Depends(get_db)):
-    rows = db.query(Interaction).all()
+def analytics(db: Session = Depends(get_db), principal: Principal = Depends(require_perm("read"))):
+    rows = db.query(Interaction).filter(Interaction.org_id == principal.org_id).all()
     total = len(rows)
     decisions = {"ALLOW": 0, "EDIT": 0, "FLAG": 0, "BLOCK": 0}
     bands = {"LOW": 0, "MEDIUM": 0, "HIGH": 0, "CRITICAL": 0}
@@ -424,7 +550,7 @@ def analytics(db: Session = Depends(get_db)):
 
 
 @router.get("/api/audit-logs")
-def audit_logs(db: Session = Depends(get_db), limit: int = 100):
+def audit_logs(db: Session = Depends(get_db), principal: Principal = Depends(require_perm("audit")), limit: int = 100):
     rows = db.query(AuditLog).order_by(AuditLog.timestamp.desc()).limit(limit).all()
     return {
         "items": [
@@ -435,15 +561,23 @@ def audit_logs(db: Session = Depends(get_db), limit: int = 100):
                 "actor": a.actor,
                 "timestamp": a.timestamp.isoformat() if a.timestamp else None,
                 "metadata": a.metadata_json,
+                "prev_hash": a.prev_hash,
+                "entry_hash": a.entry_hash,
+                "request_id": a.request_id,
             }
             for a in rows
         ]
     }
 
 
+@router.get("/api/audit-logs/verify")
+def audit_verify(db: Session = Depends(get_db), principal: Principal = Depends(require_perm("audit"))):
+    return verify_chain(db)
+
+
 @router.post("/api/feedback")
-def feedback(req: FeedbackRequest, db: Session = Depends(get_db)):
-    row = db.query(Interaction).filter(Interaction.public_id == req.interaction_id).first()
+def feedback(req: FeedbackRequest, db: Session = Depends(get_db), principal: Principal = Depends(require_perm("review"))):
+    row = db.query(Interaction).filter(Interaction.public_id == req.interaction_id, Interaction.org_id == principal.org_id).first()
     if not row:
         raise HTTPException(404, "Interaction not found")
     fb = Feedback(
@@ -455,20 +589,13 @@ def feedback(req: FeedbackRequest, db: Session = Depends(get_db)):
         comment=req.comment,
     )
     db.add(fb)
-    db.add(
-        AuditLog(
-            interaction_id=req.interaction_id,
-            event="FEEDBACK",
-            actor="reviewer",
-            metadata_json=req.model_dump(),
-        )
-    )
+    append_audit(db, event="FEEDBACK", actor=principal.email, interaction_id=req.interaction_id, metadata=req.model_dump())
     db.commit()
     return {"ok": True, "id": fb.id}
 
 
 @router.get("/api/knowledge")
-def knowledge(db: Session = Depends(get_db)):
+def knowledge(db: Session = Depends(get_db), principal: Principal = Depends(require_perm("read"))):
     docs = db.query(Document).order_by(Document.id.asc()).all()
     return {
         "items": [
@@ -488,7 +615,7 @@ def knowledge(db: Session = Depends(get_db)):
 
 
 @router.get("/api/knowledge/search")
-def knowledge_search(q: str, k: int = 5):
+def knowledge_search(q: str, k: int = 5, principal: Principal = Depends(require_perm("read"))):
     hits = get_index().search(q, k=k)
     return {
         "query": q,
@@ -505,7 +632,7 @@ def knowledge_search(q: str, k: int = 5):
 
 
 @router.get("/api/knowledge/{doc_id}")
-def knowledge_detail(doc_id: int, db: Session = Depends(get_db)):
+def knowledge_detail(doc_id: int, db: Session = Depends(get_db), principal: Principal = Depends(require_perm("read"))):
     d = db.query(Document).filter(Document.id == doc_id).first()
     if not d:
         raise HTTPException(404, "Document not found")
@@ -522,7 +649,7 @@ def knowledge_detail(doc_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/api/demos")
-def demos():
+def demos(principal: Principal = Depends(require_perm("analyze"))):
     scenarios = load_scenarios()
     grouped = {}
     for s in scenarios:
@@ -552,5 +679,17 @@ def health():
         "status": "ok",
         "product": "ControlPlane.ai",
         "demo_mode": s.demo_mode or not s.llm_api_key,
+        "auth_required": s.auth_required,
         "controlplane": "active",
     }
+
+
+@router.get("/api/health/live")
+def health_live():
+    return {"status": "live"}
+
+
+@router.get("/api/health/ready")
+def health_ready(db: Session = Depends(get_db)):
+    db.execute(text("SELECT 1"))
+    return {"status": "ready"}

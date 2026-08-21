@@ -86,9 +86,33 @@ export default function PoliciesPage() {
                 {active.industry}
               </div>
               <div>
-                <div className="text-xs text-slate-500">Risk profile</div>
-                {active.risk_profile}
+                <div className="text-xs text-slate-500">Version</div>
+                v{active.version || 1}
               </div>
+            </div>
+            <div className="flex gap-3 text-sm">
+              <label className="flex items-center gap-2">
+                Enforcement
+                <select
+                  className="border rounded-md px-2 py-1"
+                  value={active.enforcement_mode || "enforce"}
+                  onChange={(e) => setActive({ ...active, enforcement_mode: e.target.value })}
+                >
+                  <option value="enforce">Enforce</option>
+                  <option value="shadow">Shadow (record only)</option>
+                </select>
+              </label>
+              <label className="flex items-center gap-2">
+                Detector failure
+                <select
+                  className="border rounded-md px-2 py-1"
+                  value={active.fail_mode || "closed"}
+                  onChange={(e) => setActive({ ...active, fail_mode: e.target.value })}
+                >
+                  <option value="closed">Fail closed (FLAG)</option>
+                  <option value="open">Fail open (ALLOW)</option>
+                </select>
+              </label>
             </div>
             <Slider label="Privacy threshold" value={active.privacy_threshold} onChange={(n) => setActive({ ...active, privacy_threshold: n })} />
             <Slider label="Hallucination threshold" value={active.hallucination_threshold} onChange={(n) => setActive({ ...active, hallucination_threshold: n })} />

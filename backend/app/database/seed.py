@@ -5,7 +5,10 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from app.models import AuditLog, Document, Feedback, Interaction, Policy, Review
+from app.audit import append_audit
+from app.config import get_settings
+from app.models import ApiKey, Document, Feedback, Interaction, Organization, Policy, PolicyVersion, Review, User
+from app.security import hash_api_key, hash_password
 from app.services.llm import load_scenarios
 from app.services.orchestrator import controlplane
 
@@ -122,10 +125,89 @@ POLICIES = [
 ]
 
 
+def snapshot_policy(p: Policy) -> dict:
+    return {
+        "name": p.name,
+        "application_type": p.application_type,
+        "region": p.region,
+        "industry": p.industry,
+        "risk_profile": p.risk_profile,
+        "privacy_threshold": p.privacy_threshold,
+        "hallucination_threshold": p.hallucination_threshold,
+        "bias_threshold": p.bias_threshold,
+        "policy_threshold": p.policy_threshold,
+        "privacy_weight": p.privacy_weight,
+        "hallucination_weight": p.hallucination_weight,
+        "bias_weight": p.bias_weight,
+        "policy_weight": p.policy_weight,
+        "low_threshold": p.low_threshold,
+        "high_risk_action": p.high_risk_action,
+        "critical_action": p.critical_action,
+        "critical_score": p.critical_score,
+        "fail_safe_action": p.fail_safe_action,
+        "fail_mode": getattr(p, "fail_mode", "closed"),
+        "enforcement_mode": getattr(p, "enforcement_mode", "enforce"),
+        "version": getattr(p, "version", 1),
+        "notes": p.notes,
+    }
+
+
+def seed_identity(db: Session) -> Organization:
+    org = db.query(Organization).filter(Organization.slug == "meridian").first()
+    if not org:
+        org = Organization(name="Meridian Enterprises", slug="meridian")
+        db.add(org)
+        db.commit()
+        db.refresh(org)
+
+    users = [
+        ("admin@meridian.example", "ChangeMe!Admin", "Priya Shah", "governance_manager"),
+        ("owner@meridian.example", "ChangeMe!Owner", "Arjun Mehta", "app_owner"),
+        ("reviewer@meridian.example", "ChangeMe!Review", "Demo Reviewer", "reviewer"),
+        ("auditor@meridian.example", "ChangeMe!Audit", "Nisha Rao", "auditor"),
+    ]
+    for email, password, name, role in users:
+        existing = db.query(User).filter(User.email == email).first()
+        if not existing:
+            db.add(
+                User(
+                    org_id=org.id,
+                    email=email,
+                    name=name,
+                    role=role,
+                    password_hash=hash_password(password),
+                    is_active=True,
+                )
+            )
+    settings = get_settings()
+    hashed = hash_api_key(settings.demo_api_key)
+    if not db.query(ApiKey).filter(ApiKey.key_hash == hashed).first():
+        db.add(
+            ApiKey(
+                org_id=org.id,
+                name="Demo intercept key",
+                prefix=settings.demo_api_key[:12],
+                key_hash=hashed,
+                role="operator",
+                is_active=True,
+            )
+        )
+    db.commit()
+    db.query(Policy).filter(Policy.org_id.is_(None)).update({"org_id": org.id})
+    db.query(Document).filter(Document.org_id.is_(None)).update({"org_id": org.id})
+    db.query(Interaction).filter(Interaction.org_id.is_(None)).update({"org_id": org.id})
+    db.commit()
+    return org
+
+
 def seed_if_empty(db: Session) -> None:
+    org = seed_identity(db)
     if db.query(Policy).count() == 0:
         for p in POLICIES:
-            db.add(Policy(**p))
+            row = Policy(org_id=org.id, **p)
+            db.add(row)
+            db.flush()
+            db.add(PolicyVersion(policy_id=row.id, version=1, snapshot=snapshot_policy(row), actor="system"))
         db.commit()
 
     if db.query(Document).count() == 0:
@@ -152,6 +234,7 @@ def seed_if_empty(db: Session) -> None:
                     status = line.split(":**")[-1].strip()
             db.add(
                 Document(
+                    org_id=org.id,
                     name=name,
                     category=category,
                     version=version,
@@ -213,17 +296,16 @@ def seed_if_empty(db: Session) -> None:
             )
         )
         flagged.review_status = "approved"
-        db.add(
-            AuditLog(
-                interaction_id=flagged.public_id,
-                event="HUMAN_OVERRIDE",
-                actor="Demo Reviewer",
-                metadata_json={
-                    "original_decision": "FLAG",
-                    "human_decision": "APPROVE",
-                    "reason": "Verified against external source",
-                },
-            )
+        append_audit(
+            db,
+            event="HUMAN_OVERRIDE",
+            actor="Demo Reviewer",
+            interaction_id=flagged.public_id,
+            metadata={
+                "original_decision": "FLAG",
+                "human_decision": "APPROVE",
+                "reason": "Verified against external source",
+            },
         )
         db.commit()
 

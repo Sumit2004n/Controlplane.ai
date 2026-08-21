@@ -71,6 +71,20 @@ cd Controlplane.ai
 cp .env.example .env
 ```
 
+Sign in with a seeded demo account (passwords are for local/demo only — change them before any real use):
+
+| Role | Email | Password |
+| --- | --- | --- |
+| Governance manager | admin@meridian.example | ChangeMe!Admin |
+| App owner | owner@meridian.example | ChangeMe!Owner |
+| Reviewer | reviewer@meridian.example | ChangeMe!Review |
+| Auditor | auditor@meridian.example | ChangeMe!Audit |
+
+Intercept API key (send as `X-API-Key`): `cpk_demo_meridian_controlplane`
+
+This build includes a **production foundation** (session auth, RBAC, org tenancy, policy versions, prompt encryption at rest, hash-chained audit). It is **not** SSO, SOC 2, or a legal-compliance engine. Set `SECRET_KEY` to a unique value before any shared deployment.
+
+
 ## 5. Environment variables
 
 See `.env.example`. Important keys:
@@ -84,6 +98,9 @@ See `.env.example`. Important keys:
 | `LLM_MODEL` | `gpt-4o-mini` | Chat model |
 | `LLM_BASE_URL` | OpenAI | OpenAI-compatible base URL |
 | `CORS_ORIGINS` | `http://localhost:3000` | Allowed frontend origins |
+| `AUTH_REQUIRED` | `true` | Session or API key required for governance APIs |
+| `SECRET_KEY` | dev default | JWT + encryption material. Change before any real deploy |
+| `DEMO_API_KEY` | `cpk_demo_meridian_controlplane` | Seeded intercept key |
 | `FAIL_SAFE_ON_DETECTOR_ERROR` | `true` | FLAG instead of ALLOW if a detector fails under a strict policy |
 
 ## 6. Running the frontend

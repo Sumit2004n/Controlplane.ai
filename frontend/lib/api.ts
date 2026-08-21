@@ -3,9 +3,13 @@ import { Interaction, Policy, Analytics } from "./types";
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
+    credentials: "include",
     headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
     cache: "no-store",
   });
+  if (res.status === 401 && typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
+    window.location.href = "/login";
+  }
   if (!res.ok) {
     const text = await res.text();
     throw new Error(text || res.statusText);

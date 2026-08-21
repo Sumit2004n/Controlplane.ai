@@ -57,6 +57,8 @@ class PolicyUpdateRequest(BaseModel):
     critical_action: str | None = None
     critical_score: int | None = None
     fail_safe_action: str | None = None
+    fail_mode: str | None = None
+    enforcement_mode: str | None = None
     notes: str | None = None
 
 
@@ -64,6 +66,15 @@ class PolicyCreateRequest(PolicyUpdateRequest):
     name: str
     application_type: ApplicationType
     risk_profile: str = "BALANCED"
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class ApiKeyCreateRequest(BaseModel):
+    name: str = "intercept"
 
 
 class SimulateRequest(BaseModel):

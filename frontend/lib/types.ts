@@ -39,6 +39,9 @@ export type Policy = {
   critical_action: string;
   critical_score: number;
   fail_safe_action: string;
+  fail_mode?: string;
+  enforcement_mode?: string;
+  version?: number;
   notes: string;
   assumption?: string;
 };
