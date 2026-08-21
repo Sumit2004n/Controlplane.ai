@@ -41,6 +41,7 @@ app.add_middleware(SlowAPIMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list or ["*"],
+    allow_origin_regex=r"https?://.*\.(agent\.)?cvm\.dev",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

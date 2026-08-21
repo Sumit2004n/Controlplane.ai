@@ -9,7 +9,7 @@ cd "$ROOT/backend"
 python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 &
 BACK_PID=$!
 cd "$ROOT/frontend"
-npm run dev -- --port 3000 &
+npm run dev -- --hostname 0.0.0.0 --port 3000 &
 FRONT_PID=$!
 trap 'kill $BACK_PID $FRONT_PID 2>/dev/null || true' EXIT
 echo "ControlPlane.ai"
